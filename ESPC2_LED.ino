@@ -28,7 +28,7 @@ const char *AP_SSID = "ESP-RELAY";
 const char *STA_SSID = "Technotouch";
 const char *STA_PASS = "5135Innova";
 
-const int CURRENT_VERSION = 1.1;
+const int CURRENT_VERSION = 1.3;
 const char *version_url = "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt";
 const char *firmware_url = "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin";
 
