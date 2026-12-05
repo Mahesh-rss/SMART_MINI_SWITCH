@@ -28,7 +28,19 @@ const char *AP_SSID = "ESP-RELAY";
 const char *STA_SSID = "Technotouch";
 const char *STA_PASS = "5135Innova";
 
-const int CURRENT_VERSION = 1.3;
+const char *CURRENT_VERSION = "1.0";
+
+int versionCode(String s) {
+  s.trim();
+  int dot = s.indexOf('.');
+  int major = s.toInt();
+  int minor = 0;
+  if (dot >= 0) {
+    minor = s.substring(dot + 1).toInt();
+  }
+  if (minor > 99) minor = 99;
+  return major * 100 + minor;
+}
 const char *version_url = "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt";
 const char *firmware_url = "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin";
 
@@ -63,7 +75,7 @@ String statusJson() {
          ",\"r2\":" + (relayOn[1] ? 1 : 0) +
          ",\"r3\":" + (relayOn[2] ? 1 : 0) +
          ",\"r4\":" + (relayOn[3] ? 1 : 0) +
-         ",\"fw\":" + CURRENT_VERSION +
+         ",\"fw\":\"" + CURRENT_VERSION + "\"" +
          ",\"ota\":\"" + otaMsg + "\"}";
 }
 
@@ -174,11 +186,12 @@ void checkOTA() {
   String serverVersion = http.getString();
   http.end();
   serverVersion.trim();
-  int newVersion = serverVersion.toInt();
-  Serial.printf("Current version: %d\n", CURRENT_VERSION);
-  Serial.printf("Server version: %d\n", newVersion);
+  int newVersion = versionCode(serverVersion);
+  int currentVersion = versionCode(CURRENT_VERSION);
+  Serial.printf("Current version: %s\n", CURRENT_VERSION);
+  Serial.printf("Server version: %s\n", serverVersion.c_str());
 
-  if (newVersion <= CURRENT_VERSION) {
+  if (newVersion <= currentVersion) {
     otaMsg = "up to date";
     Serial.println(otaMsg);
     return;
@@ -229,7 +242,7 @@ void checkOTA() {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.printf("Firmware v%d\n", CURRENT_VERSION);
+  Serial.printf("Firmware v%s\n", CURRENT_VERSION);
 
   for (int i = 0; i < 4; i++) {
     pinMode(RELAY_PINS[i], OUTPUT);
