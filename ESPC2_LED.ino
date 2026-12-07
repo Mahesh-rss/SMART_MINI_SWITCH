@@ -28,7 +28,7 @@ const char *AP_SSID = "ESP-RELAY";
 const char *STA_SSID = "Technotouch";
 const char *STA_PASS = "5135Innova";
 
-const char *CURRENT_VERSION = "1.0";
+const char *CURRENT_VERSION = "1.3";
 
 int versionCode(String s) {
   s.trim();
@@ -94,19 +94,19 @@ void handleRoot() {
     "<p class='st' id='fw'>Firmware</p>"
     "<p><button class='tog' onclick='upd()'>Update firmware</button></p>"
     "<p class='st' id='om'></p>"
-    "<h2>Relay 1 (IO5)</h2><div class='st' id='s0'>...</div>"
+    "<h2>Relay 1 (IOv)</h2><div class='st' id='s0'>...</div>"
     "<p><button class='on' onclick=\"go('/r1/on')\">ON</button>"
     "<button class='off' onclick=\"go('/r1/off')\">OFF</button>"
     "<button class='tog' onclick=\"go('/r1/toggle')\">TOGGLE</button></p>"
-    "<h2>Relay 2 (IO6)</h2><div class='st' id='s1'>...</div>"
+    "<h2>Relay 2 (IOvi)</h2><div class='st' id='s1'>...</div>"
     "<p><button class='on' onclick=\"go('/r2/on')\">ON</button>"
     "<button class='off' onclick=\"go('/r2/off')\">OFF</button>"
     "<button class='tog' onclick=\"go('/r2/toggle')\">TOGGLE</button></p>"
-    "<h2>Relay 3 (IO7)</h2><div class='st' id='s2'>...</div>"
+    "<h2>Relay 3 (IOvii)</h2><div class='st' id='s2'>...</div>"
     "<p><button class='on' onclick=\"go('/r3/on')\">ON</button>"
     "<button class='off' onclick=\"go('/r3/off')\">OFF</button>"
     "<button class='tog' onclick=\"go('/r3/toggle')\">TOGGLE</button></p>"
-    "<h2>Relay 4 (IO10)</h2><div class='st' id='s3'>...</div>"
+    "<h2>Relay 4 (IOx)</h2><div class='st' id='s3'>...</div>"
     "<p><button class='on' onclick=\"go('/r4/on')\">ON</button>"
     "<button class='off' onclick=\"go('/r4/off')\">OFF</button>"
     "<button class='tog' onclick=\"go('/r4/toggle')\">TOGGLE</button></p>"
