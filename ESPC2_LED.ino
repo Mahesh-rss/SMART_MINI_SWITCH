@@ -24,6 +24,7 @@
 #define BTN_GPIO        GPIO_NUM_4    /* S1/S2 wall switch and button P24 are this pin */
 #define RELAY_GPIO      GPIO_NUM_7    /* relay IO7 */
 #define LED_GPIO        GPIO_NUM_10   /* sheet P6, LED, IO10 */
+#define RST_GPIO        GPIO_NUM_20   /* sheet P11, TXD, low, hold 9 seconds */
 
 #define WIFI_SSID       "ESP-RELAY"
 #define WIFI_CHANNEL    6
@@ -31,7 +32,7 @@
 
 /* Bump this before building a bin you upload as espc2_led.bin.
    espc2_version.txt on GitHub must contain the same number. */
-#define FW_VERSION      "1.6"
+#define FW_VERSION      "2.0"
 #define VERSION_URL     "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt"
 #define FIRMWARE_URL    "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin"
 
@@ -129,7 +130,105 @@ static void gpio_init_pins(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&in);
+
+    gpio_config_t rst = {
+        .pin_bit_mask = 1ULL << RST_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&rst);
     set_light(relay_load(), "memory");
+}
+
+static void wifi_erase(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_erase_all(nvs);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    home_ssid[0] = 0;
+    home_pass[0] = 0;
+}
+
+static void factory_reset(const char *why)
+{
+    ESP_LOGI(TAG, "%s, clearing WiFi, light memory kept", why);
+    wifi_erase();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+}
+
+/* Sheet: 3 power cycles, each stay shorter than 5 seconds, enters networking.
+   A normal boot that stays up 5 seconds cancels the count (anti-error deletion). */
+static void note_power_cycles(void)
+{
+    nvs_handle_t nvs;
+    uint8_t count = 0;
+    if (nvs_open("state", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_get_u8(nvs, "pcnt", &count);
+    count++;
+    if (count >= 3) {
+        nvs_set_u8(nvs, "pcnt", 0);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+        ESP_LOGI(TAG, "power cycled 3 times within 5s, clearing WiFi");
+        wifi_erase();
+        return;
+    }
+    nvs_set_u8(nvs, "pcnt", count);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void power_cycle_arm(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    nvs_handle_t nvs;
+    if (nvs_open("state", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_u8(nvs, "pcnt", 0);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    vTaskDelete(NULL);
+}
+
+static int flip_count;
+static TickType_t flip_start;
+
+static void note_switch_flip(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    if (flip_count == 0 || (now - flip_start) > pdMS_TO_TICKS(3000)) {
+        flip_count = 1;
+        flip_start = now;
+        return;
+    }
+    flip_count++;
+    if (flip_count >= 6) {
+        factory_reset("switch flipped 6 times in 3s");
+    }
+}
+
+static void reset_task(void *arg)
+{
+    int held_ms = 0;
+    while (1) {
+        if (gpio_get_level(RST_GPIO) == 0) {
+            held_ms += 10;
+            if (held_ms >= 9000) {
+                factory_reset("TXD held low 9s");
+            }
+        } else {
+            held_ms = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 static void led_task(void *arg)
@@ -163,10 +262,12 @@ static void button_task(void *arg)
         now = gpio_get_level(BTN_GPIO);
         if (now == last) {
             toggle_light("P24");
+            note_switch_flip();
             continue;
         }
         int held = now;
         toggle_light("S1/S2");
+        note_switch_flip();
         bool released = false;
         for (int i = 0; i < 70; i++) {
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -176,6 +277,7 @@ static void button_task(void *arg)
             }
         }
         if (released) {
+            note_switch_flip();
             vTaskDelay(pdMS_TO_TICKS(40));
             last = gpio_get_level(BTN_GPIO);
             ESP_LOGI(TAG, "P24 click, light follows");
@@ -723,18 +825,19 @@ static void use_home_wifi(esp_http_client_config_t *cfg)
     if (!sta_netif) {
         return;
     }
+    esp_netif_set_default_netif(sta_netif);
     memset(&sta_ifr, 0, sizeof(sta_ifr));
     if (esp_netif_get_netif_impl_name(sta_netif, sta_ifr.ifr_name) == ESP_OK) {
         cfg->if_name = &sta_ifr;
     }
 }
 
-static int fetch_server_version(void)
+static int fetch_server_version_once(void)
 {
     ver_buf_t vb = { 0 };
     esp_http_client_config_t cfg = {
         .url = VERSION_URL,
-        .timeout_ms = 20000,
+        .timeout_ms = 30000,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .event_handler = ver_http_event,
         .user_data = &vb,
@@ -743,8 +846,10 @@ static int fetch_server_version(void)
         .buffer_size_tx = 512,
     };
     use_home_wifi(&cfg);
+    ESP_LOGI(TAG, "version check heap %lu", (unsigned long)esp_get_free_heap_size());
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
+        ESP_LOGW(TAG, "version check no client");
         return -1;
     }
     esp_err_t err = esp_http_client_perform(client);
@@ -759,6 +864,18 @@ static int fetch_server_version(void)
         p++;
     }
     return version_code(p);
+}
+
+static int fetch_server_version(void)
+{
+    for (int try = 0; try < 3; try++) {
+        int code = fetch_server_version_once();
+        if (code >= 0) {
+            return code;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    return -1;
 }
 
 /* "1.3" is newer than "1" or "1.0". The part after the dot counts. */
@@ -824,10 +941,19 @@ static void ota_run(void)
     }
 
     int server_ver = fetch_server_version();
+    if (server_ver < 0 && server) {
+        ESP_LOGW(TAG, "version check failed, freeing web page and retrying");
+        httpd_stop(server);
+        server = NULL;
+        server_ver = fetch_server_version();
+    }
     ESP_LOGI(TAG, "firmware running %s, server code %d", FW_VERSION, server_ver);
     if (server_ver < 0) {
         snprintf(ota_msg, sizeof(ota_msg), "cannot reach GitHub");
         ota_busy = false;
+        if (!server) {
+            esp_restart();
+        }
         return;
     }
     if (server_ver <= version_code(FW_VERSION)) {
@@ -878,17 +1004,19 @@ void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+    note_power_cycles();
+
+    ESP_LOGI(TAG, "Firmware v%s", FW_VERSION);
+    ESP_LOGI(TAG, "Reset: TXD low 9s, or switch 6 times in 3s, or power 3 times within 5s");
 
     gpio_init_pins();
+    xTaskCreate(power_cycle_arm, "pcnt", 2048, NULL, 5, NULL);
     xTaskCreate(led_task, "led", 2048, NULL, 5, NULL);
     xTaskCreate(button_task, "btn", 2048, NULL, 5, NULL);
+    xTaskCreate(reset_task, "rst", 2048, NULL, 5, NULL);
     xTaskCreate(ota_task, "ota", 12288, NULL, 5, &ota_task_h);
 
     wifi_init();
     start_webserver();
-
-    ESP_LOGI(TAG, "Firmware v%s", FW_VERSION);
-    ESP_LOGI(TAG, "Relay IO7, switch IO4, LED IO10");
-    ESP_LOGI(TAG, "Phone: WiFi '%s' -> http://192.168.4.1/", WIFI_SSID);
 }
 
