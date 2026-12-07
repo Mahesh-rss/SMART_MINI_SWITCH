@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
+#include <ctype.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,27 +18,19 @@
 #include "esp_https_ota.h"
 #include "esp_crt_bundle.h"
 #include "esp_system.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
-#define BTN_GPIO        GPIO_NUM_4
-#define RELAY1_GPIO     GPIO_NUM_5   /* IO5 */
-#define RELAY2_GPIO     GPIO_NUM_6   /* IO6 */
-#define RELAY3_GPIO     GPIO_NUM_7   /* IO7 */
-#define RELAY4_GPIO     GPIO_NUM_10  /* IO10 */
-
-#define RELAY_ON_LEVEL  1
-#define RELAY_OFF_LEVEL 0
+#define BTN_GPIO        GPIO_NUM_4    /* S1/S2 wall switch and button P24 are this pin */
+#define RELAY_GPIO      GPIO_NUM_7    /* relay IO7 */
+#define LED_GPIO        GPIO_NUM_10   /* sheet P6, LED, IO10 */
 
 #define WIFI_SSID       "ESP-RELAY"
 #define WIFI_CHANNEL    6
 
-/* Home network, used only to download firmware. The phone still joins ESP-RELAY. */
-#define STA_SSID        "Technotouch"
-#define STA_PASS        "5135Innova"
-
 /* Bump this before building a bin you upload as espc2_led.bin.
    espc2_version.txt on GitHub must contain the same number. */
-#define FW_VERSION      "1.3"
+#define FW_VERSION      "1.4"
 #define VERSION_URL     "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt"
 #define FIRMWARE_URL    "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin"
 
@@ -49,61 +43,44 @@ static httpd_handle_t server;
 static TaskHandle_t ota_task_h;
 static volatile bool ota_busy;
 static char ota_msg[40] = "idle";
-static int r_on[4] = {0, 0, 0, 0};
-static const gpio_num_t r_gpio[4] = {
-    RELAY1_GPIO, RELAY2_GPIO, RELAY3_GPIO, RELAY4_GPIO
-};
+static volatile int relay_on;
+static char home_ssid[33];
+static char home_pass[65];
 
-static void apply_outputs(void)
+static void set_light(int on, const char *from)
 {
-    for (int i = 0; i < 4; i++) {
-        gpio_set_level(r_gpio[i], r_on[i] ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL);
-    }
-    ESP_LOGI(TAG, "IO5=%s IO6=%s IO7=%s IO10=%s",
-             r_on[0] ? "ON" : "OFF", r_on[1] ? "ON" : "OFF",
-             r_on[2] ? "ON" : "OFF", r_on[3] ? "ON" : "OFF");
+    relay_on = on ? 1 : 0;
+    gpio_set_level(RELAY_GPIO, relay_on ? 1 : 0);
+    gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
+    ESP_LOGI(TAG, "state %s  S1/S2 IO4  button P24  relay IO7  from %s",
+             relay_on ? "ON" : "OFF", from);
 }
 
-static void set_relay(int idx, int on)
+static void toggle_light(const char *from)
 {
-    if (idx < 0 || idx > 3) {
-        return;
-    }
-    r_on[idx] = on ? 1 : 0;
-    apply_outputs();
-}
-
-static void toggle_relay(int idx)
-{
-    if (idx < 0 || idx > 3) {
-        return;
-    }
-    r_on[idx] = !r_on[idx];
-    apply_outputs();
+    set_light(!relay_on, from);
 }
 
 static void gpio_init_pins(void)
 {
     gpio_config_t out = {
-        .pin_bit_mask = (1ULL << RELAY1_GPIO) | (1ULL << RELAY2_GPIO) |
-                        (1ULL << RELAY3_GPIO) | (1ULL << RELAY4_GPIO),
+        .pin_bit_mask = (1ULL << RELAY_GPIO) | (1ULL << LED_GPIO),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&out);
-    memset(r_on, 0, sizeof(r_on));
-    apply_outputs();
 
-    gpio_config_t btn = {
+    gpio_config_t in = {
         .pin_bit_mask = 1ULL << BTN_GPIO,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    gpio_config(&btn);
+    gpio_config(&in);
+    set_light(0, "startup");
 }
 
 static void button_task(void *arg)
@@ -111,60 +88,44 @@ static void button_task(void *arg)
     int last = gpio_get_level(BTN_GPIO);
     while (1) {
         int now = gpio_get_level(BTN_GPIO);
-        if (last == 1 && now == 0) {
+        if (now != last) {
             vTaskDelay(pdMS_TO_TICKS(40));
             now = gpio_get_level(BTN_GPIO);
-            if (now == 0) {
-                toggle_relay(0); /* button toggles IO5 */
+            if (now != last) {
+                last = now;
+                toggle_light("S1/S2");
             }
         }
-        last = now;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
 static const char *HTML_PAGE =
     "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>4 Relays</title>"
+    "<title>Switch</title>"
     "<style>"
-    "body{font-family:sans-serif;text-align:center;margin:1rem;background:#111;color:#eee}"
-    "h1{font-size:1.3rem}h2{font-size:1.05rem;margin:1.2rem 0 .3rem}"
-    "button{font-size:1rem;padding:.7rem 1.2rem;margin:.3rem;border:0;border-radius:8px}"
-    ".on{background:#2ecc71;color:#000}.off{background:#e74c3c;color:#fff}.tog{background:#3498db;color:#fff}"
-    ".st{font-size:1.05rem}"
+    "body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#111;font-family:sans-serif}"
+    "#b{font-size:1.5rem;font-weight:700;padding:2rem 1rem;width:86%;max-width:340px;border:0;border-radius:16px}"
+    ".off{background:#2ecc71;color:#111}.on{background:#e74c3c;color:#fff}"
+    "form{width:86%;max-width:340px;margin-top:2rem}"
+    "input,form button{width:100%;box-sizing:border-box;margin:.35rem 0;padding:.75rem;font-size:1rem;border:0;border-radius:10px}"
+    "form button{background:#3498db;color:#fff;font-weight:700}"
     "</style></head><body>"
-    "<h1>WiFi Relay Control</h1>"
-    "<p class='st' id='fw'>Firmware</p>"
-    "<p><button class='tog' onclick='upd()'>Update firmware</button></p>"
-    "<p class='st' id='om'></p>"
-    "<h2>Relay 1 (IOV)</h2><div class='st' id='s0'>...</div>"
-    "<p><button class='on' onclick=\"go('/r1/on')\">ON</button>"
-    "<button class='off' onclick=\"go('/r1/off')\">OFF</button>"
-    "<button class='tog' onclick=\"go('/r1/toggle')\">TOGGLE</button></p>"
-    "<h2>Relay 2 (IOVI)</h2><div class='st' id='s1'>...</div>"
-    "<p><button class='on' onclick=\"go('/r2/on')\">ON</button>"
-    "<button class='off' onclick=\"go('/r2/off')\">OFF</button>"
-    "<button class='tog' onclick=\"go('/r2/toggle')\">TOGGLE</button></p>"
-    "<h2>Relay 3 (IOVII)</h2><div class='st' id='s2'>...</div>"
-    "<p><button class='on' onclick=\"go('/r3/on')\">ON</button>"
-    "<button class='off' onclick=\"go('/r3/off')\">OFF</button>"
-    "<button class='tog' onclick=\"go('/r3/toggle')\">TOGGLE</button></p>"
-    "<h2>Relay 4 (IOX)</h2><div class='st' id='s3'>...</div>"
-    "<p><button class='on' onclick=\"go('/r4/on')\">ON</button>"
-    "<button class='off' onclick=\"go('/r4/off')\">OFF</button>"
-    "<button class='tog' onclick=\"go('/r4/toggle')\">TOGGLE</button></p>"
+    "<button id='b' class='off' onclick='tap()'>TAP TO TURN ON</button>"
+    "<form method='POST' action='/wifi'>"
+    "<input id='ssid' name='ssid' maxlength='32' placeholder='WiFi name'>"
+    "<input name='pass' type='password' maxlength='64' placeholder='WiFi password'>"
+    "<button type='submit'>Save WiFi</button>"
+    "</form>"
     "<script>"
-    "async function refresh(){try{const r=await fetch('/status');const j=await r.json();"
-    "document.getElementById('s0').textContent='IO5: '+(j.r1?'ON':'OFF');"
-    "document.getElementById('s1').textContent='IO6: '+(j.r2?'ON':'OFF');"
-    "document.getElementById('s2').textContent='IO7: '+(j.r3?'ON':'OFF');"
-    "document.getElementById('s3').textContent='IO10: '+(j.r4?'ON':'OFF');"
-    "document.getElementById('fw').textContent='Firmware v'+j.fw;"
-    "document.getElementById('om').textContent=j.ota;"
-    "}catch(e){document.getElementById('om').textContent='Reconnecting... join WiFi ESP-RELAY';}}"
-    "async function go(p){await fetch(p);refresh();}"
-    "async function upd(){document.getElementById('om').textContent='Checking...';await fetch('/ota');refresh();}"
-    "refresh();setInterval(refresh,2000);"
+    "async function refresh(){try{const j=await(await fetch('/status')).json();"
+    "const b=document.getElementById('b');"
+    "b.textContent=j.r1?'TAP TO TURN OFF':'TAP TO TURN ON';"
+    "b.className=j.r1?'on':'off';"
+    "const s=document.getElementById('ssid');"
+    "if(document.activeElement!==s)s.value=j.ssid||'';}catch(e){}}"
+    "async function tap(){await fetch('/r1/toggle');refresh();}"
+    "refresh();setInterval(refresh,500);"
     "</script></body></html>";
 
 static esp_err_t root_get(httpd_req_t *req)
@@ -173,30 +134,40 @@ static esp_err_t root_get(httpd_req_t *req)
     return httpd_resp_send(req, HTML_PAGE, HTTPD_RESP_USE_STRLEN);
 }
 
+static void json_escape(const char *in, char *out, size_t outlen)
+{
+    size_t j = 0;
+    if (outlen == 0) {
+        return;
+    }
+    for (size_t i = 0; in[i] && j + 2 < outlen; i++) {
+        if ((in[i] == '"' || in[i] == '\\') && j + 3 < outlen) {
+            out[j++] = '\\';
+        }
+        out[j++] = in[i];
+    }
+    out[j] = 0;
+}
+
 static esp_err_t send_status(httpd_req_t *req)
 {
-    char buf[128];
+    char ssid[70];
+    char buf[180];
+    json_escape(home_ssid, ssid, sizeof(ssid));
     snprintf(buf, sizeof(buf),
-             "{\"r1\":%d,\"r2\":%d,\"r3\":%d,\"r4\":%d,\"fw\":\"%s\",\"ota\":\"%s\"}",
-             r_on[0], r_on[1], r_on[2], r_on[3], FW_VERSION, ota_msg);
+             "{\"r1\":%d,\"fw\":\"%s\",\"ota\":\"%s\",\"ssid\":\"%s\"}",
+             relay_on, FW_VERSION, ota_msg, ssid);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t status_get(httpd_req_t *req) { return send_status(req); }
 
-static esp_err_t r1_on(httpd_req_t *req)  { set_relay(0, 1); return send_status(req); }
-static esp_err_t r1_off(httpd_req_t *req) { set_relay(0, 0); return send_status(req); }
-static esp_err_t r1_tog(httpd_req_t *req) { toggle_relay(0); return send_status(req); }
-static esp_err_t r2_on(httpd_req_t *req)  { set_relay(1, 1); return send_status(req); }
-static esp_err_t r2_off(httpd_req_t *req) { set_relay(1, 0); return send_status(req); }
-static esp_err_t r2_tog(httpd_req_t *req) { toggle_relay(1); return send_status(req); }
-static esp_err_t r3_on(httpd_req_t *req)  { set_relay(2, 1); return send_status(req); }
-static esp_err_t r3_off(httpd_req_t *req) { set_relay(2, 0); return send_status(req); }
-static esp_err_t r3_tog(httpd_req_t *req) { toggle_relay(2); return send_status(req); }
-static esp_err_t r4_on(httpd_req_t *req)  { set_relay(3, 1); return send_status(req); }
-static esp_err_t r4_off(httpd_req_t *req) { set_relay(3, 0); return send_status(req); }
-static esp_err_t r4_tog(httpd_req_t *req) { toggle_relay(3); return send_status(req); }
+static esp_err_t r1_tog(httpd_req_t *req)
+{
+    toggle_light("phone");
+    return send_status(req);
+}
 
 static esp_err_t ota_start(httpd_req_t *req)
 {
@@ -206,6 +177,132 @@ static esp_err_t ota_start(httpd_req_t *req)
         xTaskNotifyGive(ota_task_h);
     }
     return send_status(req);
+}
+
+static void url_decode(char *s)
+{
+    char *w = s;
+    for (char *r = s; *r; r++) {
+        if (*r == '+' ) {
+            *w++ = ' ';
+        } else if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
+            int hi = isdigit((unsigned char)r[1]) ? r[1] - '0' : tolower((unsigned char)r[1]) - 'a' + 10;
+            int lo = isdigit((unsigned char)r[2]) ? r[2] - '0' : tolower((unsigned char)r[2]) - 'a' + 10;
+            *w++ = (char)((hi << 4) | lo);
+            r += 2;
+        } else {
+            *w++ = *r;
+        }
+    }
+    *w = 0;
+}
+
+static void form_value(char *body, const char *key, char *out, size_t outlen)
+{
+    size_t klen = strlen(key);
+    out[0] = 0;
+    for (char *p = body; p && *p; ) {
+        char *amp = strchr(p, '&');
+        if (amp) {
+            *amp = 0;
+        }
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            strncpy(out, p + klen + 1, outlen - 1);
+            out[outlen - 1] = 0;
+            url_decode(out);
+        }
+        if (!amp) {
+            break;
+        }
+        p = amp + 1;
+    }
+}
+
+static void wifi_load(void)
+{
+    nvs_handle_t nvs;
+    size_t slen = sizeof(home_ssid);
+    size_t plen = sizeof(home_pass);
+    home_ssid[0] = 0;
+    home_pass[0] = 0;
+    if (nvs_open("wifi", NVS_READONLY, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_get_str(nvs, "ssid", home_ssid, &slen);
+    nvs_get_str(nvs, "pass", home_pass, &plen);
+    nvs_close(nvs);
+}
+
+static void wifi_save(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_set_str(nvs, "ssid", home_ssid);
+    nvs_set_str(nvs, "pass", home_pass);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void wifi_connect_home(void)
+{
+    wifi_config_t sta = { 0 };
+    if (home_ssid[0] == 0) {
+        return;
+    }
+    memcpy(sta.sta.ssid, home_ssid, strlen(home_ssid) > 32 ? 32 : strlen(home_ssid));
+    memcpy(sta.sta.password, home_pass, strlen(home_pass) > 64 ? 64 : strlen(home_pass));
+    sta.sta.threshold.authmode = home_pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    esp_wifi_set_config(WIFI_IF_STA, &sta);
+    esp_wifi_connect();
+    ESP_LOGI(TAG, "joining home WiFi %s", home_ssid);
+}
+
+static esp_err_t wifi_post(httpd_req_t *req)
+{
+    char body[200];
+    char ssid[33];
+    char pass[65];
+    int len = req->content_len;
+    int got = 0;
+
+    if (len <= 0 || len >= (int)sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "too long");
+        return ESP_OK;
+    }
+    while (got < len) {
+        int n = httpd_req_recv(req, body + got, len - got);
+        if (n <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad");
+            return ESP_OK;
+        }
+        got += n;
+    }
+    body[got] = 0;
+    form_value(body, "ssid", ssid, sizeof(ssid));
+    form_value(body, "pass", pass, sizeof(pass));
+    if (ssid[0] == 0) {
+        httpd_resp_set_type(req, "text/html");
+        httpd_resp_sendstr(req, "<p>Type the WiFi name.</p><p><a href='/'>Back</a></p>");
+        return ESP_OK;
+    }
+    if (pass[0] && strlen(pass) < 8) {
+        httpd_resp_set_type(req, "text/html");
+        httpd_resp_sendstr(req, "<p>Password must be at least 8 characters, or leave it empty.</p><p><a href='/'>Back</a></p>");
+        return ESP_OK;
+    }
+    strncpy(home_ssid, ssid, sizeof(home_ssid) - 1);
+    home_ssid[sizeof(home_ssid) - 1] = 0;
+    strncpy(home_pass, pass, sizeof(home_pass) - 1);
+    home_pass[sizeof(home_pass) - 1] = 0;
+    wifi_save();
+    wifi_connect_home();
+    ESP_LOGI(TAG, "home WiFi saved: %s", home_ssid);
+    httpd_resp_set_status(req, "303 See Other");
+    httpd_resp_set_hdr(req, "Location", "/");
+    httpd_resp_sendstr(req, "");
+    return ESP_OK;
 }
 
 static void start_webserver(void)
@@ -221,18 +318,8 @@ static void start_webserver(void)
     const httpd_uri_t uris[] = {
         { .uri = "/",          .method = HTTP_GET, .handler = root_get },
         { .uri = "/status",    .method = HTTP_GET, .handler = status_get },
-        { .uri = "/r1/on",     .method = HTTP_GET, .handler = r1_on },
-        { .uri = "/r1/off",    .method = HTTP_GET, .handler = r1_off },
         { .uri = "/r1/toggle", .method = HTTP_GET, .handler = r1_tog },
-        { .uri = "/r2/on",     .method = HTTP_GET, .handler = r2_on },
-        { .uri = "/r2/off",    .method = HTTP_GET, .handler = r2_off },
-        { .uri = "/r2/toggle", .method = HTTP_GET, .handler = r2_tog },
-        { .uri = "/r3/on",     .method = HTTP_GET, .handler = r3_on },
-        { .uri = "/r3/off",    .method = HTTP_GET, .handler = r3_off },
-        { .uri = "/r3/toggle", .method = HTTP_GET, .handler = r3_tog },
-        { .uri = "/r4/on",     .method = HTTP_GET, .handler = r4_on },
-        { .uri = "/r4/off",    .method = HTTP_GET, .handler = r4_off },
-        { .uri = "/r4/toggle", .method = HTTP_GET, .handler = r4_tog },
+        { .uri = "/wifi",      .method = HTTP_POST, .handler = wifi_post },
         { .uri = "/ota",       .method = HTTP_GET, .handler = ota_start },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -251,11 +338,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         wifi_event_ap_stadisconnected_t *e = event_data;
         ESP_LOGI(TAG, "phone left " MACSTR, MAC2STR(e->mac));
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        if (home_ssid[0]) {
+            esp_wifi_connect();
+        }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(wifi_evt, WIFI_CONNECTED_BIT);
-        ESP_LOGW(TAG, "home WiFi disconnected, retrying");
-        esp_wifi_connect();
+        if (home_ssid[0]) {
+            ESP_LOGW(TAG, "home WiFi disconnected, retrying");
+            esp_wifi_connect();
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = event_data;
         ESP_LOGI(TAG, "home WiFi IP: " IPSTR, IP2STR(&e->ip_info.ip));
@@ -293,10 +384,13 @@ static void wifi_init(void)
     ap.ap.password[0] = 0;
     ap.ap.pmf_cfg.required = false;
 
+    wifi_load();
     wifi_config_t sta = { 0 };
-    strncpy((char *)sta.sta.ssid, STA_SSID, sizeof(sta.sta.ssid));
-    strncpy((char *)sta.sta.password, STA_PASS, sizeof(sta.sta.password));
-    sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    if (home_ssid[0]) {
+        memcpy(sta.sta.ssid, home_ssid, strlen(home_ssid) > 32 ? 32 : strlen(home_ssid));
+        memcpy(sta.sta.password, home_pass, strlen(home_pass) > 64 ? 64 : strlen(home_pass));
+        sta.sta.threshold.authmode = home_pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    }
 
     wifi_country_t country = {
         .cc = "01",
@@ -315,7 +409,11 @@ static void wifi_init(void)
     esp_wifi_set_max_tx_power(80);
 
     ESP_LOGI(TAG, "WiFi AP OPEN SSID=%s ch=%d", WIFI_SSID, WIFI_CHANNEL);
-    ESP_LOGI(TAG, "WiFi STA joining %s for firmware updates", STA_SSID);
+    if (home_ssid[0]) {
+        ESP_LOGI(TAG, "home WiFi saved: %s", home_ssid);
+    } else {
+        ESP_LOGI(TAG, "home WiFi is not set. Type it on the phone page.");
+    }
 }
 
 typedef struct {
@@ -510,6 +608,6 @@ void app_main(void)
     start_webserver();
 
     ESP_LOGI(TAG, "Firmware v%s", FW_VERSION);
-    ESP_LOGI(TAG, "Relays: IO5 IO6 IO7 IO10  (button toggles IO5)");
+    ESP_LOGI(TAG, "Relay IO7, switch IO4, LED IO10");
     ESP_LOGI(TAG, "Phone: WiFi '%s' -> http://192.168.4.1/", WIFI_SSID);
 }
