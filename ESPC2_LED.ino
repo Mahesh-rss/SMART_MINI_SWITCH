@@ -27,10 +27,11 @@
 
 #define WIFI_SSID       "ESP-RELAY"
 #define WIFI_CHANNEL    6
+#define WIFI_JOIN_ATTEMPTS 10
 
 /* Bump this before building a bin you upload as espc2_led.bin.
    espc2_version.txt on GitHub must contain the same number. */
-#define FW_VERSION      "1.4"
+#define FW_VERSION      "1.5"
 #define VERSION_URL     "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt"
 #define FIRMWARE_URL    "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin"
 
@@ -42,16 +43,26 @@ static esp_netif_t *sta_netif;
 static httpd_handle_t server;
 static TaskHandle_t ota_task_h;
 static volatile bool ota_busy;
+static volatile bool ota_blink;
 static char ota_msg[40] = "idle";
 static volatile int relay_on;
 static char home_ssid[33];
 static char home_pass[65];
+static bool sta_connecting;
+static bool wifi_retry = true;
+static bool wifi_testing;
+static bool wifi_hold = true;
+static int wifi_fails;
+static wifi_ap_record_t scan_recs[16];
+static uint16_t scan_count;
 
 static void set_light(int on, const char *from)
 {
     relay_on = on ? 1 : 0;
     gpio_set_level(RELAY_GPIO, relay_on ? 1 : 0);
-    gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
+    if (!ota_blink) {
+        gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
+    }
     ESP_LOGI(TAG, "state %s  S1/S2 IO4  button P24  relay IO7  from %s",
              relay_on ? "ON" : "OFF", from);
 }
@@ -83,20 +94,51 @@ static void gpio_init_pins(void)
     set_light(0, "startup");
 }
 
+static void led_task(void *arg)
+{
+    int on = 0;
+    while (1) {
+        if (ota_blink) {
+            on = !on;
+            gpio_set_level(LED_GPIO, on ? 0 : 1);
+            vTaskDelay(pdMS_TO_TICKS(200));
+        } else {
+            gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+}
+
 static void button_task(void *arg)
 {
     int last = gpio_get_level(BTN_GPIO);
     while (1) {
         int now = gpio_get_level(BTN_GPIO);
-        if (now != last) {
-            vTaskDelay(pdMS_TO_TICKS(40));
-            now = gpio_get_level(BTN_GPIO);
-            if (now != last) {
-                last = now;
-                toggle_light("S1/S2");
-            }
+        if (now == last) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
+        now = gpio_get_level(BTN_GPIO);
+        if (now == last) {
+            continue;
+        }
+        int changed = now;
+        bool back = false;
+        for (int i = 0; i < 30; i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            if (gpio_get_level(BTN_GPIO) == last) {
+                back = true;
+                break;
+            }
+        }
+        if (back) {
+            toggle_light("P24");
+            last = gpio_get_level(BTN_GPIO);
+        } else {
+            toggle_light("S1/S2");
+            last = changed;
+        }
     }
 }
 
@@ -107,24 +149,45 @@ static const char *HTML_PAGE =
     "body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#111;font-family:sans-serif}"
     "#b{font-size:1.5rem;font-weight:700;padding:2rem 1rem;width:86%;max-width:340px;border:0;border-radius:16px}"
     ".off{background:#2ecc71;color:#111}.on{background:#e74c3c;color:#fff}"
+    "p{color:#eee;text-align:center}"
+    "#upd{display:none;margin-top:1rem;background:#3498db;color:#fff;font-size:1rem;padding:.7rem 1rem;width:86%;max-width:340px;border:0;border-radius:10px}"
     "form{width:86%;max-width:340px;margin-top:2rem}"
     "input,form button{width:100%;box-sizing:border-box;margin:.35rem 0;padding:.75rem;font-size:1rem;border:0;border-radius:10px}"
     "form button{background:#3498db;color:#fff;font-weight:700}"
+    "#nets button{background:#333;color:#eee}"
     "</style></head><body>"
-    "<button id='b' class='off' onclick='tap()'>TAP TO TURN ON</button>"
-    "<form method='POST' action='/wifi'>"
+    "<button id='b' class='off' style='display:none' onclick='tap()'>TAP TO TURN ON</button>"
+    "<p id='fw' style='display:none'></p><p id='om'></p>"
+    "<button id='upd' onclick='check()'>Update firmware</button>"
+    "<form id='wf' method='POST' action='/wifi'>"
+    "<div id='nets'></div>"
     "<input id='ssid' name='ssid' maxlength='32' placeholder='WiFi name'>"
     "<input name='pass' type='password' maxlength='64' placeholder='WiFi password'>"
     "<button type='submit'>Save WiFi</button>"
     "</form>"
     "<script>"
+    "let asked=false,listed=false;"
+    "async function listNets(){const box=document.getElementById('nets');box.textContent='Scanning...';"
+    "try{const nets=await(await fetch('/nets')).json();box.innerHTML='';"
+    "if(!nets.length){box.textContent='no networks found';return;}"
+    "nets.forEach(function(n){const b=document.createElement('button');b.type='button';"
+    "b.textContent=n.s+' ('+n.r+')';b.onclick=function(){document.getElementById('ssid').value=n.s;};"
+    "box.appendChild(b);});}catch(e){box.textContent='scan failed';}}"
     "async function refresh(){try{const j=await(await fetch('/status')).json();"
     "const b=document.getElementById('b');"
     "b.textContent=j.r1?'TAP TO TURN OFF':'TAP TO TURN ON';"
     "b.className=j.r1?'on':'off';"
-    "const s=document.getElementById('ssid');"
-    "if(document.activeElement!==s)s.value=j.ssid||'';}catch(e){}}"
+    "document.getElementById('fw').textContent='Firmware v'+j.fw;"
+    "document.getElementById('om').textContent=(j.net&&j.ota&&j.ota!=='idle')?j.ota:'';"
+    "document.getElementById('b').style.display=j.net?'block':'none';"
+    "document.getElementById('fw').style.display=j.net?'block':'none';"
+    "document.getElementById('upd').style.display=j.net?'block':'none';"
+    "document.getElementById('wf').style.display=j.net?'none':'block';"
+    "if(!j.net&&!listed){listed=true;listNets();}"
+    "if(j.net&&!asked&&(!j.ota||j.ota==='idle')){asked=true;fetch('/ota');}"
+    "}catch(e){}}"
     "async function tap(){await fetch('/r1/toggle');refresh();}"
+    "async function check(){document.getElementById('om').textContent='checking';await fetch('/ota');refresh();}"
     "refresh();setInterval(refresh,500);"
     "</script></body></html>";
 
@@ -152,11 +215,12 @@ static void json_escape(const char *in, char *out, size_t outlen)
 static esp_err_t send_status(httpd_req_t *req)
 {
     char ssid[70];
-    char buf[180];
+    char buf[220];
+    int net = (wifi_evt && (xEventGroupGetBits(wifi_evt) & WIFI_CONNECTED_BIT)) ? 1 : 0;
     json_escape(home_ssid, ssid, sizeof(ssid));
     snprintf(buf, sizeof(buf),
-             "{\"r1\":%d,\"fw\":\"%s\",\"ota\":\"%s\",\"ssid\":\"%s\"}",
-             relay_on, FW_VERSION, ota_msg, ssid);
+             "{\"r1\":%d,\"fw\":\"%s\",\"ota\":\"%s\",\"ssid\":\"%s\",\"net\":%d}",
+             relay_on, FW_VERSION, ota_msg, ssid, net);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
 }
@@ -197,19 +261,23 @@ static void url_decode(char *s)
     *w = 0;
 }
 
-static void form_value(char *body, const char *key, char *out, size_t outlen)
+static void form_value(const char *body, const char *key, char *out, size_t outlen)
 {
     size_t klen = strlen(key);
     out[0] = 0;
-    for (char *p = body; p && *p; ) {
-        char *amp = strchr(p, '&');
-        if (amp) {
-            *amp = 0;
-        }
-        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
-            strncpy(out, p + klen + 1, outlen - 1);
-            out[outlen - 1] = 0;
+    const char *p = body;
+    while (p && *p) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strlen(p);
+        if (len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            size_t vlen = len - klen - 1;
+            if (vlen >= outlen) {
+                vlen = outlen - 1;
+            }
+            memcpy(out, p + klen + 1, vlen);
+            out[vlen] = 0;
             url_decode(out);
+            return;
         }
         if (!amp) {
             break;
@@ -245,6 +313,37 @@ static void wifi_save(void)
     nvs_close(nvs);
 }
 
+static void trim_ends(char *s)
+{
+    char *start = s;
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+    if (start != s) {
+        memmove(s, start, strlen(start) + 1);
+    }
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        s[--n] = 0;
+    }
+}
+
+static const char *wifi_fail_text(uint8_t reason)
+{
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:
+        return "network not found";
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        return "security not compatible";
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        return "password rejected";
+    default:
+        return "not connected";
+    }
+}
+
 static void wifi_connect_home(void)
 {
     wifi_config_t sta = { 0 };
@@ -253,10 +352,65 @@ static void wifi_connect_home(void)
     }
     memcpy(sta.sta.ssid, home_ssid, strlen(home_ssid) > 32 ? 32 : strlen(home_ssid));
     memcpy(sta.sta.password, home_pass, strlen(home_pass) > 64 ? 64 : strlen(home_pass));
+    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     sta.sta.threshold.authmode = home_pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    sta.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    sta.sta.pmf_cfg.capable = true;
+    sta.sta.pmf_cfg.required = false;
     esp_wifi_set_config(WIFI_IF_STA, &sta);
-    esp_wifi_connect();
-    ESP_LOGI(TAG, "joining home WiFi %s", home_ssid);
+    if (sta_connecting) {
+        return;
+    }
+    if (esp_wifi_connect() == ESP_OK) {
+        sta_connecting = true;
+        ESP_LOGI(TAG, "joining home WiFi %s", home_ssid);
+    }
+}
+
+static int wifi_scan_list(void)
+{
+    wifi_scan_config_t scan = {
+        .show_hidden = true,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+    };
+    scan_count = 0;
+    if (esp_wifi_scan_start(&scan, true) != ESP_OK) {
+        ESP_LOGW(TAG, "scan failed");
+        return -1;
+    }
+    uint16_t found = 16;
+    if (esp_wifi_scan_get_ap_records(&found, scan_recs) != ESP_OK) {
+        ESP_LOGI(TAG, "scan done");
+        ESP_LOGI(TAG, "no networks found");
+        return -1;
+    }
+    scan_count = found;
+    ESP_LOGI(TAG, "scan done");
+    if (found == 0) {
+        ESP_LOGI(TAG, "no networks found");
+        return 0;
+    }
+    ESP_LOGI(TAG, "%u networks found", found);
+    for (int i = 0; i < found; i++) {
+        ESP_LOGI(TAG, "%d: %s (%d)", i + 1, (char *)scan_recs[i].ssid, scan_recs[i].rssi);
+    }
+    return found;
+}
+
+static bool wifi_wait_join(void)
+{
+    for (int c = 0; c < WIFI_JOIN_ATTEMPTS; c++) {
+        if (xEventGroupGetBits(wifi_evt) & WIFI_CONNECTED_BIT) {
+            return true;
+        }
+        if (!sta_connecting) {
+            wifi_connect_home();
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+        ESP_LOGI(TAG, "*");
+    }
+    return (xEventGroupGetBits(wifi_evt) & WIFI_CONNECTED_BIT) != 0;
 }
 
 static esp_err_t wifi_post(httpd_req_t *req)
@@ -282,33 +436,96 @@ static esp_err_t wifi_post(httpd_req_t *req)
     body[got] = 0;
     form_value(body, "ssid", ssid, sizeof(ssid));
     form_value(body, "pass", pass, sizeof(pass));
-    if (ssid[0] == 0) {
+    trim_ends(ssid);
+    trim_ends(pass);
+    if (ssid[0] == 0 || pass[0] == 0) {
         httpd_resp_set_type(req, "text/html");
-        httpd_resp_sendstr(req, "<p>Type the WiFi name.</p><p><a href='/'>Back</a></p>");
+        httpd_resp_sendstr(req,
+            "<!DOCTYPE html><html><body style='font-family:sans-serif;text-align:center;padding-top:80px;background:#111;color:#eee'>"
+            "<h2 style='color:#e53935'>Error!</h2>"
+            "<p>Please fill all the fields.</p>"
+            "<p><a href='/' style='color:#8cf'>Back</a></p></body></html>");
         return ESP_OK;
     }
-    if (pass[0] && strlen(pass) < 8) {
+    if (strlen(pass) < 8) {
         httpd_resp_set_type(req, "text/html");
-        httpd_resp_sendstr(req, "<p>Password must be at least 8 characters, or leave it empty.</p><p><a href='/'>Back</a></p>");
+        httpd_resp_sendstr(req, "<p>Password must be at least 8 characters.</p><p><a href='/'>Back</a></p>");
         return ESP_OK;
     }
     strncpy(home_ssid, ssid, sizeof(home_ssid) - 1);
     home_ssid[sizeof(home_ssid) - 1] = 0;
     strncpy(home_pass, pass, sizeof(home_pass) - 1);
     home_pass[sizeof(home_pass) - 1] = 0;
+
+    wifi_testing = true;
+    wifi_retry = false;
+    wifi_fails = 0;
+    xEventGroupClearBits(wifi_evt, WIFI_CONNECTED_BIT);
+    sta_connecting = false;
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    bool joined = wifi_wait_join();
+    wifi_testing = false;
+
+    httpd_resp_set_type(req, "text/html");
+    if (!joined) {
+        ESP_LOGI(TAG, "Connect timed out, opening AP");
+        sta_connecting = false;
+        esp_wifi_disconnect();
+        httpd_resp_sendstr(req,
+            "<!DOCTYPE html><html><body style='font-family:sans-serif;text-align:center;padding-top:80px;background:#111;color:#eee'>"
+            "<h2 style='color:#e53935'>WiFi Connection Failed!</h2>"
+            "<p>Please check SSID and Password.</p>"
+            "<p><a href='/' style='color:#8cf'>Back</a></p></body></html>");
+        return ESP_OK;
+    }
+
     wifi_save();
-    wifi_connect_home();
     ESP_LOGI(TAG, "home WiFi saved: %s", home_ssid);
-    httpd_resp_set_status(req, "303 See Other");
-    httpd_resp_set_hdr(req, "Location", "/");
-    httpd_resp_sendstr(req, "");
+    httpd_resp_sendstr(req,
+        "<!DOCTYPE html><html><body style='font-family:sans-serif;text-align:center;padding-top:80px;background:#111;color:#eee'>"
+        "<h2 style='color:#4CAF50'>Success!</h2>"
+        "<p>Settings saved successfully.</p>"
+        "<p>Device restarting...</p></body></html>");
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    esp_restart();
     return ESP_OK;
+}
+
+static esp_err_t nets_get(httpd_req_t *req)
+{
+    char json[1100];
+    size_t used = 0;
+
+    json[0] = '[';
+    used = 1;
+    for (int i = 0; i < scan_count && used + 80 < sizeof(json); i++) {
+        char name[70];
+        if (scan_recs[i].ssid[0] == 0) {
+            continue;
+        }
+        json_escape((char *)scan_recs[i].ssid, name, sizeof(name));
+        int n = snprintf(json + used, sizeof(json) - used, "%s{\"s\":\"%s\",\"r\":%d}",
+                         used > 1 ? "," : "", name, scan_recs[i].rssi);
+        if (n < 0 || (size_t)n >= sizeof(json) - used) {
+            break;
+        }
+        used += n;
+    }
+    if (used + 2 < sizeof(json)) {
+        json[used++] = ']';
+        json[used] = 0;
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
 static void start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 20;
+    config.stack_size = 8192;
     if (httpd_start(&server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start failed");
         server = NULL;
@@ -320,6 +537,7 @@ static void start_webserver(void)
         { .uri = "/status",    .method = HTTP_GET, .handler = status_get },
         { .uri = "/r1/toggle", .method = HTTP_GET, .handler = r1_tog },
         { .uri = "/wifi",      .method = HTTP_POST, .handler = wifi_post },
+        { .uri = "/nets",      .method = HTTP_GET,  .handler = nets_get },
         { .uri = "/ota",       .method = HTTP_GET, .handler = ota_start },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -338,17 +556,28 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         wifi_event_ap_stadisconnected_t *e = event_data;
         ESP_LOGI(TAG, "phone left " MACSTR, MAC2STR(e->mac));
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        if (home_ssid[0]) {
-            esp_wifi_connect();
+        if (!wifi_hold) {
+            wifi_connect_home();
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *d = event_data;
+        sta_connecting = false;
         xEventGroupClearBits(wifi_evt, WIFI_CONNECTED_BIT);
-        if (home_ssid[0]) {
-            ESP_LOGW(TAG, "home WiFi disconnected, retrying");
-            esp_wifi_connect();
+        ESP_LOGW(TAG, "home WiFi %s, reason %d", wifi_fail_text(d->reason), d->reason);
+        if (!wifi_testing && wifi_retry) {
+            wifi_fails++;
+            if (wifi_fails >= WIFI_JOIN_ATTEMPTS) {
+                ESP_LOGI(TAG, "Connect timed out, opening AP");
+                wifi_retry = false;
+            } else {
+                wifi_connect_home();
+            }
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = event_data;
+        sta_connecting = false;
+        wifi_fails = 0;
+        wifi_retry = true;
         ESP_LOGI(TAG, "home WiFi IP: " IPSTR, IP2STR(&e->ip_info.ip));
         if (sta_netif) {
             esp_netif_set_default_netif(sta_netif);
@@ -409,8 +638,11 @@ static void wifi_init(void)
     esp_wifi_set_max_tx_power(80);
 
     ESP_LOGI(TAG, "WiFi AP OPEN SSID=%s ch=%d", WIFI_SSID, WIFI_CHANNEL);
+    wifi_scan_list();
+    wifi_hold = false;
     if (home_ssid[0]) {
         ESP_LOGI(TAG, "home WiFi saved: %s", home_ssid);
+        wifi_connect_home();
     } else {
         ESP_LOGI(TAG, "home WiFi is not set. Type it on the phone page.");
     }
@@ -561,6 +793,8 @@ static void ota_run(void)
     }
 
     snprintf(ota_msg, sizeof(ota_msg), "downloading");
+    ota_blink = true;
+    ESP_LOGI(TAG, "LED blinking while firmware updates");
     esp_err_t err = download_firmware();
     if (err == ESP_ERR_NO_MEM && server) {
         ESP_LOGW(TAG, "low memory, stopping web page and retrying");
@@ -580,6 +814,7 @@ static void ota_run(void)
         esp_restart();
     }
     snprintf(ota_msg, sizeof(ota_msg), "update failed");
+    ota_blink = false;
     ota_busy = false;
 }
 
@@ -601,6 +836,7 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
 
     gpio_init_pins();
+    xTaskCreate(led_task, "led", 2048, NULL, 5, NULL);
     xTaskCreate(button_task, "btn", 2048, NULL, 5, NULL);
     xTaskCreate(ota_task, "ota", 12288, NULL, 5, &ota_task_h);
 
@@ -611,3 +847,4 @@ void app_main(void)
     ESP_LOGI(TAG, "Relay IO7, switch IO4, LED IO10");
     ESP_LOGI(TAG, "Phone: WiFi '%s' -> http://192.168.4.1/", WIFI_SSID);
 }
+
