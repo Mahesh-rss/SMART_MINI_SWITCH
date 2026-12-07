@@ -31,7 +31,7 @@
 
 /* Bump this before building a bin you upload as espc2_led.bin.
    espc2_version.txt on GitHub must contain the same number. */
-#define FW_VERSION      "1.5"
+#define FW_VERSION      "1.6"
 #define VERSION_URL     "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt"
 #define FIRMWARE_URL    "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin"
 
@@ -56,12 +56,50 @@ static int wifi_fails;
 static wifi_ap_record_t scan_recs[16];
 static uint16_t scan_count;
 
+static void relay_save(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("state", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_set_u8(nvs, "relay", relay_on ? 1 : 0);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static int relay_load(void)
+{
+    nvs_handle_t nvs;
+    uint8_t saved = 0;
+    if (nvs_open("state", NVS_READONLY, &nvs) != ESP_OK) {
+        return 0;
+    }
+    nvs_get_u8(nvs, "relay", &saved);
+    nvs_close(nvs);
+    return saved ? 1 : 0;
+}
+
+static int home_wifi_up(void)
+{
+    if (!wifi_evt) {
+        return 0;
+    }
+    return (xEventGroupGetBits(wifi_evt) & WIFI_CONNECTED_BIT) ? 1 : 0;
+}
+
 static void set_light(int on, const char *from)
 {
     relay_on = on ? 1 : 0;
     gpio_set_level(RELAY_GPIO, relay_on ? 1 : 0);
     if (!ota_blink) {
-        gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
+        if (!home_wifi_up()) {
+            gpio_set_level(LED_GPIO, 0);
+        } else {
+            gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
+        }
+    }
+    if (strcmp(from, "memory") != 0) {
+        relay_save();
     }
     ESP_LOGI(TAG, "state %s  S1/S2 IO4  button P24  relay IO7  from %s",
              relay_on ? "ON" : "OFF", from);
@@ -91,7 +129,7 @@ static void gpio_init_pins(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&in);
-    set_light(0, "startup");
+    set_light(relay_load(), "memory");
 }
 
 static void led_task(void *arg)
@@ -102,6 +140,9 @@ static void led_task(void *arg)
             on = !on;
             gpio_set_level(LED_GPIO, on ? 0 : 1);
             vTaskDelay(pdMS_TO_TICKS(200));
+        } else if (!home_wifi_up()) {
+            gpio_set_level(LED_GPIO, 0);
+            vTaskDelay(pdMS_TO_TICKS(100));
         } else {
             gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -118,26 +159,29 @@ static void button_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(15));
         now = gpio_get_level(BTN_GPIO);
         if (now == last) {
+            toggle_light("P24");
             continue;
         }
-        int changed = now;
-        bool back = false;
-        for (int i = 0; i < 30; i++) {
+        int held = now;
+        toggle_light("S1/S2");
+        bool released = false;
+        for (int i = 0; i < 70; i++) {
             vTaskDelay(pdMS_TO_TICKS(10));
-            if (gpio_get_level(BTN_GPIO) == last) {
-                back = true;
+            if (gpio_get_level(BTN_GPIO) != held) {
+                released = true;
                 break;
             }
         }
-        if (back) {
-            toggle_light("P24");
+        if (released) {
+            vTaskDelay(pdMS_TO_TICKS(40));
             last = gpio_get_level(BTN_GPIO);
+            ESP_LOGI(TAG, "P24 click, light follows");
         } else {
-            toggle_light("S1/S2");
-            last = changed;
+            last = held;
+            ESP_LOGI(TAG, "S1/S2 flip, light follows");
         }
     }
 }
