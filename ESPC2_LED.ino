@@ -32,7 +32,7 @@
 
 /* Bump this before building a bin you upload as espc2_led.bin.
    espc2_version.txt on GitHub must contain the same number. */
-#define FW_VERSION      "2.2"
+#define FW_VERSION      "2.3"
 #define VERSION_URL     "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt"
 #define FIRMWARE_URL    "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin"
 
@@ -92,12 +92,8 @@ static void set_light(int on, const char *from)
 {
     relay_on = on ? 1 : 0;
     gpio_set_level(RELAY_GPIO, relay_on ? 1 : 0);
-    if (!ota_blink) {
-        if (!home_wifi_up()) {
-            gpio_set_level(LED_GPIO, 0);
-        } else {
-            gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
-        }
+    if (!ota_blink && home_wifi_up()) {
+        gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
     }
     if (strcmp(from, "memory") != 0) {
         relay_save();
@@ -244,8 +240,9 @@ static void led_task(void *arg)
             gpio_set_level(LED_GPIO, on ? 0 : 1);
             vTaskDelay(pdMS_TO_TICKS(200));
         } else if (!home_wifi_up()) {
-            gpio_set_level(LED_GPIO, 0);
-            vTaskDelay(pdMS_TO_TICKS(100));
+            on = !on;
+            gpio_set_level(LED_GPIO, on ? 0 : 1);
+            vTaskDelay(pdMS_TO_TICKS(1000));
         } else {
             gpio_set_level(LED_GPIO, relay_on ? 0 : 1);
             vTaskDelay(pdMS_TO_TICKS(100));
