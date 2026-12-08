@@ -32,7 +32,7 @@
 
 /* Bump this before building a bin you upload as espc2_led.bin.
    espc2_version.txt on GitHub must contain the same number. */
-#define FW_VERSION      "2.1"
+#define FW_VERSION      "2.2"
 #define VERSION_URL     "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt"
 #define FIRMWARE_URL    "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin"
 
@@ -301,6 +301,7 @@ static const char *HTML_PAGE =
     ".off{background:#2ecc71;color:#111}.on{background:#e74c3c;color:#fff}"
     "p{color:#eee;text-align:center}"
     "#upd{display:none;margin-top:1rem;background:#3498db;color:#fff;font-size:1rem;padding:.7rem 1rem;width:86%;max-width:340px;border:0;border-radius:10px}"
+    "#rst{display:none;margin-top:.5rem;background:transparent;color:#bbb;font-size:.8rem;padding:.35rem .7rem;border:1px solid #555;border-radius:8px}"
     "form{width:86%;max-width:340px;margin-top:2rem}"
     "input,form button{width:100%;box-sizing:border-box;margin:.35rem 0;padding:.75rem;font-size:1rem;border:0;border-radius:10px}"
     "form button{background:#3498db;color:#fff;font-weight:700}"
@@ -309,6 +310,7 @@ static const char *HTML_PAGE =
     "<button id='b' class='off' style='display:none' onclick='tap()'>TAP TO TURN ON</button>"
     "<p id='fw' style='display:none'></p><p id='om'></p>"
     "<button id='upd' onclick='check()'>Update firmware</button>"
+    "<button id='rst' onclick='doReset()'>Reset</button>"
     "<form id='wf' method='POST' action='/wifi'>"
     "<div id='nets'></div>"
     "<input id='ssid' name='ssid' maxlength='32' placeholder='WiFi name'>"
@@ -332,12 +334,14 @@ static const char *HTML_PAGE =
     "document.getElementById('b').style.display=j.net?'block':'none';"
     "document.getElementById('fw').style.display=j.net?'block':'none';"
     "document.getElementById('upd').style.display=j.net?'block':'none';"
+    "document.getElementById('rst').style.display=j.net?'inline-block':'none';"
     "document.getElementById('wf').style.display=j.net?'none':'block';"
     "if(!j.net&&!listed){listed=true;listNets();}"
     "if(j.net&&!asked&&(!j.ota||j.ota==='idle')){asked=true;fetch('/ota');}"
     "}catch(e){}}"
     "async function tap(){await fetch('/r1/toggle');refresh();}"
     "async function check(){document.getElementById('om').textContent='checking';await fetch('/ota');refresh();}"
+    "async function doReset(){if(!confirm('Clear saved WiFi?'))return;await fetch('/reset',{method:'POST'});}"
     "refresh();setInterval(refresh,500);"
     "</script></body></html>";
 
@@ -381,6 +385,14 @@ static esp_err_t r1_tog(httpd_req_t *req)
 {
     toggle_light("phone");
     return send_status(req);
+}
+
+static esp_err_t phone_reset(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_send(req, "reset", HTTPD_RESP_USE_STRLEN);
+    factory_reset("phone reset");
+    return ESP_OK;
 }
 
 static esp_err_t ota_start(httpd_req_t *req)
@@ -689,6 +701,7 @@ static void start_webserver(void)
         { .uri = "/wifi",      .method = HTTP_POST, .handler = wifi_post },
         { .uri = "/nets",      .method = HTTP_GET,  .handler = nets_get },
         { .uri = "/ota",       .method = HTTP_GET, .handler = ota_start },
+        { .uri = "/reset",     .method = HTTP_POST, .handler = phone_reset },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(server, &uris[i]);
