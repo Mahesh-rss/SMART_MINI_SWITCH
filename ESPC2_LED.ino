@@ -24,7 +24,7 @@
 #define BTN_GPIO        GPIO_NUM_4    /* S1/S2 wall switch and button P24 are this pin */
 #define RELAY_GPIO      GPIO_NUM_7    /* relay IO7 */
 #define LED_GPIO        GPIO_NUM_10   /* sheet P6, LED, IO10 */
-#define RST_GPIO        GPIO_NUM_20   /* sheet P11, TXD, low, hold 9 seconds */
+#define RST_GPIO        GPIO_NUM_20   /* sheet P11, TXD, low: click toggles, hold 9s resets */
 
 #define WIFI_SSID       "ESP-RELAY"
 #define WIFI_CHANNEL    6
@@ -32,7 +32,7 @@
 
 /* Bump this before building a bin you upload as espc2_led.bin.
    espc2_version.txt on GitHub must contain the same number. */
-#define FW_VERSION      "2.0"
+#define FW_VERSION      "2.1"
 #define VERSION_URL     "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_version.txt"
 #define FIRMWARE_URL    "https://raw.githubusercontent.com/Mahesh-rss/SMART_MINI_SWITCH/master/espc2_led.bin"
 
@@ -225,6 +225,10 @@ static void reset_task(void *arg)
                 factory_reset("TXD held low 9s");
             }
         } else {
+            if (held_ms >= 50 && held_ms < 9000) {
+                toggle_light("TXD");
+                ESP_LOGI(TAG, "TXD click, light follows");
+            }
             held_ms = 0;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -1007,7 +1011,7 @@ void app_main(void)
     note_power_cycles();
 
     ESP_LOGI(TAG, "Firmware v%s", FW_VERSION);
-    ESP_LOGI(TAG, "Reset: TXD low 9s, or switch 6 times in 3s, or power 3 times within 5s");
+    ESP_LOGI(TAG, "TXD click toggles the light; hold TXD low 9s to clear WiFi");
 
     gpio_init_pins();
     xTaskCreate(power_cycle_arm, "pcnt", 2048, NULL, 5, NULL);
